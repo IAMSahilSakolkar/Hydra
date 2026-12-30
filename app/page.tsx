@@ -10,6 +10,22 @@ const Atom = dynamic(() => import("@/components/Atom"), { ssr: false });
 type Msg = { role: "user" | "assistant"; content: string };
 type Status = "idle" | "listening" | "thinking" | "speaking";
 
+// Decides when to close the mic, from the loudness (RMS) of each 50 ms slice.
+function createEndpointer() {
+  let floor = 0.01, loud = 0, quiet = 0, total = 0, heard = false;
+  return (rms: number): "wait" | "end" | "nothing" => {
+    total += 50;
+    floor = rms < floor ? rms : floor + (rms - floor) * 0.005; // background noise
+    if (rms > Math.min(0.08, Math.max(0.015, floor * 3))) {
+      loud += 50; quiet = 0;
+      if (loud >= 150) heard = true; // ignore single clicks and bumps
+    } else { loud = 0; quiet += 50; }
+    if (heard && quiet >= 1500) return "end";
+    if (!heard && total >= 8000) return "nothing";
+    return "wait";
+  };
+}
+
 export default function Home() {
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
@@ -51,13 +67,15 @@ export default function Home() {
     stop(); setError("");
     const id = turn.current;
     try {
+      const audio = audioContext(); // start it during the click, or some browsers keep it paused
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (id !== turn.current) return stream.getTracks().forEach(t => t.stop());
       const source = audioContext().createMediaStreamSource(stream);
       const a = makeAnalyser(); source.connect(a); analyser.current = a;
       const rec = new MediaRecorder(stream);
       const chunks: Blob[] = [];
-      const release = () => { source.disconnect(); stream.getTracks().forEach(t => t.stop()); analyser.current = null; };
+      let watch: ReturnType<typeof setInterval> | undefined;
+      const release = () => { clearInterval(watch); source.disconnect(); stream.getTracks().forEach(t => t.stop()); analyser.current = null; };
       const limit = setTimeout(() => finish(), 60000);
       function finish() { clearTimeout(limit); if (rec.state !== "inactive") rec.stop(); }
       recorder.current = finish;
@@ -79,6 +97,15 @@ export default function Home() {
       cleanup.current = () => { clearTimeout(limit); rec.onstop = null; if (rec.state !== "inactive") rec.stop(); release(); };
       rec.start();
       setStatus("listening");
+      const samples = new Float32Array(a.fftSize);
+      const check = createEndpointer();
+      watch = setInterval(() => {
+        if (audio.state !== "running") return; // no readings, so leave it to the Done button
+        a.getFloatTimeDomainData(samples);
+        const result = check(Math.sqrt(samples.reduce((sum, v) => sum + v * v, 0) / samples.length));
+        if (result === "end") finish();
+        if (result === "nothing") { stop(); setError("I didn't hear anything. Click Mic to try again."); }
+      }, 50);
     } catch { setError("Microphone unavailable or permission denied."); }
   }
 
@@ -116,7 +143,7 @@ export default function Home() {
       source.start();
     } else if (res.status === 501 && window.speechSynthesis) {
       const u = new SpeechSynthesisUtterance(clean);
-      u.onend = () => { if (id === turn.current) setStatus("idle"); };
+      u.onend = u.onerror = () => { if (id === turn.current) setStatus("idle"); };
       window.speechSynthesis.speak(u);
     } else throw new Error("Voice output failed.");
     setStatus("speaking");
@@ -132,11 +159,11 @@ export default function Home() {
     const history: Msg[] = [...messages.filter(m => m.content), { role: "user", content: q }];
     setMessages([...history, { role: "assistant", content: "" }]);
     abort.current = new AbortController();
+    let text = "";
     try {
       const res = await fetch("/api/chat", { method: "POST", body: JSON.stringify({ messages: history.slice(-20) }), signal: abort.current.signal });
       if (!res.ok || !res.body) throw new Error((await res.text()) || "Request failed.");
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let text = "";
       for (;;) {
         const { done, value } = await reader.read();
         if (done || id !== turn.current) break;
@@ -146,7 +173,10 @@ export default function Home() {
       if (id !== turn.current) return;
       if (spoken && !muted && text) await speak(text, id); else setStatus("idle");
     } catch (e) {
-      if (id === turn.current) { setError((e as Error).message); setStatus("idle"); }
+      if (id !== turn.current) return;
+      setError((e as Error).message); setStatus("idle");
+      // Nothing came back: put the message back in the box so it isn't lost
+      if (!text) { setMessages(messages); setInput(draft => draft || q); }
     }
   }
 
@@ -160,14 +190,22 @@ export default function Home() {
       {messages.length > 0 && (
         <motion.section ref={box} onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="absolute inset-x-0 bottom-24 mx-auto max-h-[42dvh] max-w-2xl overflow-y-auto px-5 [scrollbar-width:none] [text-shadow:0_0_6px_#000,0_0_3px_#000]">
           {messages.map((m, i) => m.role === "user"
-            ? <p key={i} className="mt-4 text-neutral-500">{m.content}</p>
+            ? <p key={i} className="mt-4 whitespace-pre-wrap text-neutral-500">{m.content}</p>
             : <div key={i} className="answer"><Markdown remarkPlugins={[gfm]} rehypePlugins={[highlight]}>{m.content}</Markdown></div>)}
         </motion.section>
       )}
       <div className="absolute inset-x-0 bottom-5 mx-auto max-w-2xl px-5">
         {error && <p role="alert" className="mb-2 text-sm text-red-400">{error}</p>}
-        <form onSubmit={e => { e.preventDefault(); ask(input); }} className="flex items-center gap-4 border-b border-neutral-700 py-3 text-sm">
-          <input value={input} onChange={e => setInput(e.target.value)} placeholder="Ask Hydra anything" aria-label="Question" className="min-w-0 flex-1 bg-transparent text-base outline-none" />
+        <form onSubmit={e => { e.preventDefault(); if (status !== "thinking") ask(input); }} className="flex items-center gap-4 border-b border-neutral-700 py-3 text-sm">
+          <textarea value={input} onChange={e => setInput(e.target.value)} placeholder="Ask Hydra anything" aria-label="Question"
+            rows={Math.min(5, input.split("\n").length)}
+            onKeyDown={e => {
+              // Enter sends; Shift+Enter keeps the normal new line
+              if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              if (!e.repeat) e.currentTarget.form?.requestSubmit();
+            }}
+            className="min-w-0 flex-1 resize-none bg-transparent text-base outline-none" />
           <button type="button" onClick={status === "idle" ? listen : status === "listening" ? () => recorder.current() : stop}>{status === "idle" ? "Mic" : status === "listening" ? "Done" : "Stop"}</button>
           <button type="button" onClick={() => { if (!muted && status === "speaking") stop(); setMuted(!muted); }}>{muted ? "Unmute" : "Mute"}</button>
           <button type="submit">Send</button>

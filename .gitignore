@@ -2,3 +2,7 @@ node_modules
 .next
 .env*
 !.env.example
+agent/.venv
+agent/token.txt
+agent/site.txt
+__pycache__

@@ -5,26 +5,16 @@ import { motion } from "framer-motion";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
 import highlight from "rehype-highlight";
+import Music from "@/components/Music";
+import MicCheck from "@/components/MicCheck";
+import { micError, openMic, toWav } from "@/lib/audio";
+import { findSite, target } from "@/lib/commands";
+import { voiceDetector } from "@/lib/vad";
+import { nextGreeting } from "@/lib/greetings";
 
 const Atom = dynamic(() => import("@/components/Atom"), { ssr: false });
-type Msg = { role: "user" | "assistant"; content: string };
-type Status = "idle" | "listening" | "thinking" | "speaking";
-
-// Decides when to close the mic, from the loudness (RMS) of each 50 ms slice.
-function createEndpointer() {
-  let floor = 0.01, loud = 0, quiet = 0, total = 0, heard = false;
-  return (rms: number): "wait" | "end" | "nothing" => {
-    total += 50;
-    floor = rms < floor ? rms : floor + (rms - floor) * 0.005; // background noise
-    if (rms > Math.min(0.08, Math.max(0.015, floor * 3))) {
-      loud += 50; quiet = 0;
-      if (loud >= 150) heard = true; // ignore single clicks and bumps
-    } else { loud = 0; quiet += 50; }
-    if (heard && quiet >= 1500) return "end";
-    if (!heard && total >= 8000) return "nothing";
-    return "wait";
-  };
-}
+type Msg = { role: "user" | "assistant"; content: string; image?: string; prompt?: string };
+type Status = "idle" | "listening" | "thinking" | "speaking" | "generating image";
 
 export default function Home() {
   const [messages, setMessages] = useState<Msg[]>([]);
@@ -36,10 +26,12 @@ export default function Home() {
   const ctx = useRef<AudioContext | null>(null);
   const cleanup = useRef<() => void>(() => {});
   const abort = useRef<AbortController | null>(null);
+  const [greeting, setGreeting] = useState("");
+  useEffect(() => setGreeting(nextGreeting()), []);
   const turn = useRef(0);
   const box = useRef<HTMLElement>(null);
   const follow = useRef(true);
-  useEffect(() => { if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [messages]);
+  useEffect(() => { setTimeout(() => { if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, 100); if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [messages]);
   const recorder = useRef<() => void>(() => {});
 
   function stop() {
@@ -67,17 +59,21 @@ export default function Home() {
     stop(); setError("");
     const id = turn.current;
     try {
-      const audio = audioContext(); // start it during the click, or some browsers keep it paused
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await openMic();
       if (id !== turn.current) return stream.getTracks().forEach(t => t.stop());
       const source = audioContext().createMediaStreamSource(stream);
       const a = makeAnalyser(); source.connect(a); analyser.current = a;
       const rec = new MediaRecorder(stream);
       const chunks: Blob[] = [];
-      let watch: ReturnType<typeof setInterval> | undefined;
-      const release = () => { clearInterval(watch); source.disconnect(); stream.getTracks().forEach(t => t.stop()); analyser.current = null; };
-      const limit = setTimeout(() => finish(), 60000);
-      function finish() { clearTimeout(limit); if (rec.state !== "inactive") rec.stop(); }
+      const release = () => { source.disconnect(); stream.getTracks().forEach(t => t.stop()); analyser.current = null; };
+      const detect = voiceDetector(), samples = new Uint8Array(a.fftSize);
+      const limit = setInterval(() => {
+        a.getByteTimeDomainData(samples);
+        const state = detect(Math.sqrt(samples.reduce((n, v) => n + ((v - 128) / 128) ** 2, 0) / samples.length));
+        if (state === "done") finish();
+        if (state === "none") { stop(); setError("I didn't hear anything. Click Mic to try again."); }
+      }, 100);
+      function finish() { clearInterval(limit); if (rec.state !== "inactive") rec.stop(); }
       recorder.current = finish;
       rec.ondataavailable = e => chunks.push(e.data);
       rec.onstop = async () => {
@@ -94,35 +90,10 @@ export default function Home() {
           if (id === turn.current) { setError((e as Error).message); setStatus("idle"); }
         }
       };
-      cleanup.current = () => { clearTimeout(limit); rec.onstop = null; if (rec.state !== "inactive") rec.stop(); release(); };
+      cleanup.current = () => { clearInterval(limit); rec.onstop = null; if (rec.state !== "inactive") rec.stop(); release(); };
       rec.start();
       setStatus("listening");
-      const samples = new Float32Array(a.fftSize);
-      const check = createEndpointer();
-      watch = setInterval(() => {
-        if (audio.state !== "running") return; // no readings, so leave it to the Done button
-        a.getFloatTimeDomainData(samples);
-        const result = check(Math.sqrt(samples.reduce((sum, v) => sum + v * v, 0) / samples.length));
-        if (result === "end") finish();
-        if (result === "nothing") { stop(); setError("I didn't hear anything. Click Mic to try again."); }
-      }, 50);
-    } catch { setError("Microphone unavailable or permission denied."); }
-  }
-
-  // Convert the recording to 16 kHz mono WAV, a format Gemini accepts
-  async function toWav(blob: Blob) {
-    const input = await audioContext().decodeAudioData(await blob.arrayBuffer());
-    const off = new OfflineAudioContext(1, Math.ceil(input.duration * 16000), 16000);
-    const src = off.createBufferSource(); src.buffer = input; src.connect(off.destination); src.start();
-    const pcm = (await off.startRendering()).getChannelData(0);
-    const view = new DataView(new ArrayBuffer(44 + pcm.length * 2));
-    const text = (at: number, t: string) => [...t].forEach((c, k) => view.setUint8(at + k, c.charCodeAt(0)));
-    text(0, "RIFF"); view.setUint32(4, 36 + pcm.length * 2, true); text(8, "WAVEfmt ");
-    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-    view.setUint32(24, 16000, true); view.setUint32(28, 32000, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-    text(36, "data"); view.setUint32(40, pcm.length * 2, true);
-    pcm.forEach((v, k) => view.setInt16(44 + k * 2, Math.max(-1, Math.min(1, v)) * 0x7fff, true));
-    return new Blob([view], { type: "audio/wav" });
+    } catch (e) { setError(micError(e)); setStatus("idle"); }
   }
 
   async function speak(text: string, id: number) {
@@ -143,27 +114,80 @@ export default function Home() {
       source.start();
     } else if (res.status === 501 && window.speechSynthesis) {
       const u = new SpeechSynthesisUtterance(clean);
-      u.onend = u.onerror = () => { if (id === turn.current) setStatus("idle"); };
+      u.onend = () => { if (id === turn.current) setStatus("idle"); };
       window.speechSynthesis.speak(u);
     } else throw new Error("Voice output failed.");
     setStatus("speaking");
+  }
+
+  function say(text: string, spoken: boolean) {
+    if (!spoken || muted) return setStatus("idle");
+    abort.current = new AbortController();
+    speak(text, turn.current).catch(() => setStatus("idle"));
+  }
+
+  function openSite(site: { name: string; url: string }, q: string, spoken: boolean) {
+    setError("");
+    const tab = window.open(site.url, "_blank");
+    if (tab) tab.opener = null;
+    const note = tab ? `Opening ${site.name}.` : `Your browser blocked the new tab. Use the link for ${site.name}.`;
+    setMessages([...messages, { role: "user", content: q }, { role: "assistant", content: `${note}\n\n[Open the page](${site.url})` }]);
+    say(note, spoken);
+  }
+
+  async function makeImage(prompt: string, history: Msg[], spoken: boolean) {
+    const id = turn.current;
+    setStatus("generating image");
+    setMessages([...history, { role: "assistant", content: "Generating your image…" }]);
+    const res = await fetch("/api/image", { method: "POST", body: JSON.stringify({ prompt }), signal: abort.current?.signal });
+    if (id !== turn.current) return;
+    if (!res.ok) {
+      const why = await res.text();
+      setMessages([...history, { role: "assistant", content: why }]);
+      return setStatus("idle");
+    }
+    const { image } = await res.json();
+    if (id !== turn.current) return;
+    setMessages([...history, { role: "assistant", content: `Generated image: ${prompt}`, image, prompt }]);
+    say("Here is your image.", spoken);
+  }
+
+  function variation(prompt: string) {
+    stop(); setError(""); follow.current = true;
+    abort.current = new AbortController();
+    makeImage(prompt, [...messages, { role: "user", content: "Make another variation" }], false).catch(e => { setError(e.message); setStatus("idle"); });
   }
 
   async function ask(question: string, spoken = false) {
     const q = question.trim();
     if (!q) return;
     follow.current = true;
+    const low = q.toLowerCase().replace(/[.!?]+$/, "");
+    if (/^(stop|stop (speaking|talking)|be quiet)$/.test(low)) { stop(); return setInput(""); }
+    if (/^(repeat( that)?|say that again)$/.test(low)) {
+      const last = [...messages].reverse().find(m => m.role === "assistant" && m.content);
+      if (last) {
+        stop(); setInput(""); abort.current = new AbortController();
+        return void speak(last.content, turn.current).catch(e => setError(e.message));
+      }
+    }
+    const site = findSite(q);
+    if (site) { stop(); setInput(""); return openSite(site, q, spoken); }
     stop(); setError(""); setInput(""); setStatus("thinking");
     if (spoken && !muted) audioContext();
     const id = turn.current;
     const history: Msg[] = [...messages.filter(m => m.content), { role: "user", content: q }];
     setMessages([...history, { role: "assistant", content: "" }]);
     abort.current = new AbortController();
-    let text = "";
     try {
-      const res = await fetch("/api/chat", { method: "POST", body: JSON.stringify({ messages: history.slice(-20) }), signal: abort.current.signal });
+      const plan = await fetch("/api/route", { method: "POST", body: JSON.stringify({ messages: history.map(m => ({ role: m.role, content: m.content })) }), signal: abort.current.signal }).then(r => r.json());
+      if (id !== turn.current) return;
+      if (plan.tool === "image" && plan.prompt) return await makeImage(plan.prompt, history, spoken);
+      if (plan.tool === "open" && (plan.site || plan.query)) return openSite(target(plan.site || "google", plan.query), q, spoken);
+      const res = await fetch("/api/chat", { method: "POST", body: JSON.stringify({ messages: history.slice(-20).map(m => ({ role: m.role, content: m.content })) }), signal: abort.current.signal });
       if (!res.ok || !res.body) throw new Error((await res.text()) || "Request failed.");
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
       for (;;) {
         const { done, value } = await reader.read();
         if (done || id !== turn.current) break;
@@ -173,44 +197,53 @@ export default function Home() {
       if (id !== turn.current) return;
       if (spoken && !muted && text) await speak(text, id); else setStatus("idle");
     } catch (e) {
-      if (id !== turn.current) return;
-      setError((e as Error).message); setStatus("idle");
-      // Nothing came back: put the message back in the box so it isn't lost
-      if (!text) { setMessages(messages); setInput(draft => draft || q); }
+      if (id === turn.current) { setError((e as Error).message); setStatus("idle"); }
     }
   }
 
   return (
     <main className="relative h-dvh">
-      <div className="absolute inset-0"><Atom audio={analyser} thinking={status === "thinking"} /></div>
-      <header className="absolute top-0 flex w-full justify-between p-5 text-sm text-neutral-400">
+      <div className="absolute inset-0"><Atom audio={analyser} thinking={status === "thinking" || status === "generating image"} /></div>
+      <header className="absolute top-0 z-10 flex w-full justify-between p-5 text-sm text-neutral-400">
         <span className="tracking-[0.4em] text-white">HYDRA</span>
-        <span role="status">● {status}</span>
+        <div className="flex flex-wrap items-center justify-end gap-4">
+          <Music status={status} />
+          <MicCheck onStart={stop} />
+          <span role="status">● {status}</span>
+        </div>
       </header>
       {messages.length > 0 && (
-        <motion.section ref={box} onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="absolute inset-x-0 bottom-24 mx-auto max-h-[42dvh] max-w-2xl overflow-y-auto px-5 [scrollbar-width:none] [text-shadow:0_0_6px_#000,0_0_3px_#000]">
+        <motion.section ref={box} onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }} initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="absolute inset-x-0 bottom-32 mx-auto max-h-[42dvh] max-w-2xl overflow-y-auto px-5 [scrollbar-width:none] [text-shadow:0_0_6px_#000,0_0_3px_#000]">
           {messages.map((m, i) => m.role === "user"
             ? <p key={i} className="mt-4 whitespace-pre-wrap text-neutral-500">{m.content}</p>
-            : <div key={i} className="answer"><Markdown remarkPlugins={[gfm]} rehypePlugins={[highlight]}>{m.content}</Markdown></div>)}
+            : <div key={i} className="answer"><Markdown components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }} remarkPlugins={[gfm]} rehypePlugins={[highlight]}>{m.content}</Markdown>
+              {m.image && <figure>
+                <img src={m.image} alt={m.prompt} className="w-full" />
+                <figcaption className="mt-2 flex gap-4 text-sm underline">
+                  <button onClick={() => variation(m.prompt!)}>Variation</button>
+                  <a href={m.image} download="hydra.jpg">Download</a>
+                </figcaption>
+              </figure>}
+            </div>)}
         </motion.section>
       )}
-      <div className="absolute inset-x-0 bottom-5 mx-auto max-w-2xl px-5">
+      <div className="absolute inset-x-0 bottom-10 mx-auto max-w-2xl px-5">
+        {!messages.length && greeting && <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 1.2 }} className="mb-3 text-center text-neutral-300">{greeting}</motion.p>}
         {error && <p role="alert" className="mb-2 text-sm text-red-400">{error}</p>}
-        <form onSubmit={e => { e.preventDefault(); if (status !== "thinking") ask(input); }} className="flex items-center gap-4 border-b border-neutral-700 py-3 text-sm">
-          <textarea value={input} onChange={e => setInput(e.target.value)} placeholder="Ask Hydra anything" aria-label="Question"
-            rows={Math.min(5, input.split("\n").length)}
+        <form onSubmit={e => { e.preventDefault(); ask(input); }} className="flex items-center gap-4 border-b border-neutral-700 py-3 text-sm">
+          <textarea value={input} rows={Math.min(5, input.split("\n").length)} onChange={e => setInput(e.target.value)}
             onKeyDown={e => {
-              // Enter sends; Shift+Enter keeps the normal new line
               if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
               e.preventDefault();
-              if (!e.repeat) e.currentTarget.form?.requestSubmit();
+              if (!e.repeat) ask(input);
             }}
-            className="min-w-0 flex-1 resize-none bg-transparent text-base outline-none" />
+            placeholder="Ask Hydra anything" aria-label="Question" className="min-w-0 flex-1 resize-none bg-transparent text-base outline-none" />
           <button type="button" onClick={status === "idle" ? listen : status === "listening" ? () => recorder.current() : stop}>{status === "idle" ? "Mic" : status === "listening" ? "Done" : "Stop"}</button>
           <button type="button" onClick={() => { if (!muted && status === "speaking") stop(); setMuted(!muted); }}>{muted ? "Unmute" : "Mute"}</button>
           <button type="submit">Send</button>
         </form>
       </div>
+      <footer className="absolute bottom-2 w-full text-center text-xs text-neutral-600">Personal Intelligence System — Sahil Sakolkar</footer>
     </main>
   );
 }

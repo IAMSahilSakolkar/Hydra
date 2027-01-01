@@ -5,6 +5,8 @@ import { motion } from "framer-motion";
 import Markdown from "react-markdown";
 import gfm from "remark-gfm";
 import highlight from "rehype-highlight";
+import Desktop from "@/components/Desktop";
+import { agent, asksAboutScreen, findApp } from "@/lib/desktop";
 import Music from "@/components/Music";
 import MicCheck from "@/components/MicCheck";
 import { micError, openMic, toWav } from "@/lib/audio";
@@ -135,6 +137,28 @@ export default function Home() {
     say(note, spoken);
   }
 
+  async function desktop(q: string, app: string | null, spoken: boolean) {
+    stop(); setError(""); setInput("");
+    const id = turn.current, history: Msg[] = [...messages, { role: "user", content: q }];
+    const show = (content: string) => setMessages([...history, { role: "assistant", content }]);
+    setStatus("thinking"); show("Working on it…");
+    let note: string;
+    try {
+      if (app) note = (await agent("/open", { app })).message;
+      else if (!confirm("Capture your whole screen and send it to Google Gemini? Close anything private first.")) note = "Screen capture cancelled.";
+      else {
+        const { image } = await agent("/screen", {});
+        const res = await fetch("/api/vision", { method: "POST", body: JSON.stringify({ image, question: q }) });
+        note = await res.text();
+      }
+    } catch (e) {
+      note = e instanceof TypeError ? "Desktop agent disconnected." : (e as Error).message;
+    }
+    if (id !== turn.current) return;
+    show(note);
+    say(note, spoken);
+  }
+
   async function makeImage(prompt: string, history: Msg[], spoken: boolean) {
     const id = turn.current;
     setStatus("generating image");
@@ -171,6 +195,8 @@ export default function Home() {
         return void speak(last.content, turn.current).catch(e => setError(e.message));
       }
     }
+    const app = findApp(q), screen = asksAboutScreen(q);
+    if (app || screen) return desktop(q, app, spoken);
     const site = findSite(q);
     if (site) { stop(); setInput(""); return openSite(site, q, spoken); }
     stop(); setError(""); setInput(""); setStatus("thinking");
@@ -207,6 +233,7 @@ export default function Home() {
       <header className="absolute top-0 z-10 flex w-full justify-between p-5 text-sm text-neutral-400">
         <span className="tracking-[0.4em] text-white">HYDRA</span>
         <div className="flex flex-wrap items-center justify-end gap-4">
+          <Desktop onWake={() => { if (status === "idle") listen(); }} onSleep={stop} />
           <Music status={status} />
           <MicCheck onStart={stop} />
           <span role="status">● {status}</span>
